@@ -12,7 +12,7 @@ module;
 
 export module Systic.System.Concurrency.SlotThreadSafe;
 
-import :CpuIntrinsics;
+export import :CpuIntrinsics;
 export import :SlotOperationResult;
 
 export namespace Systic::System::Concurrency {
@@ -21,20 +21,25 @@ export namespace Systic::System::Concurrency {
      * @class SlotThreadSafe
      * @tparam T The type of elements stored in the array.
      *
+     * @BitPolarity
+     * - vacancy bit 0: Vacant / empty
+     * - vacancy bit 1: Occupied / present
+     * - control bit 0: Free
+     * - control bit 1: Busy
+     *
      * @UsageRecommendation
-     * Dynamic Allocation: Use when the total capacity is fixed at construction and never needs resizing.
-     * Power-of-Two Geometry: Use when the size can be constrained to 2^n to leverage bit-shift index mapping.
-     * Fine-Grained Concurrency: Use when threads need to operate on individual slots simultaneously without locking the container.
-     * High-Frequency Lookup: Use to replace linear boolean scans with hardware-accelerated bit-scanning.
+     * - Dynamic Allocation: Use when the total capacity is fixed at construction and never needs resizing.
+     * - Power-of-Two Geometry: Use when the size can be constrained to 2^n to leverage bit-shift index mapping.
+     * - Fine-Grained Concurrency: Use when threads need to operate on individual slots simultaneously without locking the container.
+     * - High-Frequency Lookup: Use to replace linear boolean scans with hardware-accelerated bit-scanning.
      *
      * @Capabilities
-     * L1 Cache Dominance: Metadata is packed at 1 bit/slot, keeping the entire search-space resident in the L1 cache.
-     * Instruction-Level Parallelism: Evaluates a full Machine Word (W) of slots in a single CPU cycle using countr_zero.
-     * Branchless Traversal: All index calculations use Bit-Shifts (S) and Masks (M), bypassing the CPU's branch predictor entirely.
-     * Lock-Free Sovereignty: Concurrent access via Atomic Fetch-Or/And without mutex-induced context switches.
+     * - L1 Cache Dominance: Metadata is packed at 1 bit/slot, keeping the entire search-space resident in the L1 cache.
+     * - Instruction-Level Parallelism: Evaluates a full Machine Word (W) of slots in a single CPU cycle using countr_zero.
+     * - Branchless Traversal: All index calculations use Bit-Shifts (S) and Masks (M), bypassing the CPU's branch predictor entirely.
+     * - Lock-Free Sovereignty: Concurrent access via Atomic Fetch-Or/And without mutex-induced context switches.
      */
     template <typename T>
-    requires std::is_copy_assignable_v<T>
     class SlotThreadSafe {
         private:
             /**
@@ -45,16 +50,21 @@ export namespace Systic::System::Concurrency {
             /**
              * Raw heap block for packed metadata:
              * [ Size (1 word) | Controls (N/64 words) | Vacancy (N/64 words) ]
+             * Bit polarity:
+             * - vacancy bit 0: Vacant / empty; bit 1: Occupied / present
+             * - control bit 0: Free; bit 1: Busy
              */
             std::uint64_t* metadata{nullptr};
 
             /**
              * Raw pointer pointing into the metadata array for control bits.
+             * Bit 0 = Free, Bit 1 = Busy.
              */
             std::uint64_t* controls{nullptr};
 
             /**
              * Raw pointer pointing into the metadata array for vacancy bits.
+             * Bit 0 = Vacant / empty, Bit 1 = Occupied / present.
              */
             std::uint64_t* vacancy{nullptr};
 
@@ -69,7 +79,7 @@ export namespace Systic::System::Concurrency {
              */
             void validateArraySize(const std::size_t& size) const {
                 if (size < 64 || std::popcount(size) != 1) [[unlikely]] {
-                    throw std::invalid_argument("[FATAL] Systic::SlotThreadSafe - Geometry violation. "
+                    throw std::invalid_argument("[FATAL] SlotThreadSafe - Geometry violation. "
                                                 "Size must be a power of 2 and >= 64.\n");
                 }
             }
@@ -104,6 +114,7 @@ export namespace Systic::System::Concurrency {
             /**
              * @MethodKind Hot
              * Perform a safe operation on the array slot within the lock bit boundary.
+             * Control bit 0 = Free, bit 1 = Busy.
              */
             template <typename ReturnType, typename Func>
             ReturnType safeArraySlotOperation(const std::size_t& index, const Func callback) const {
@@ -137,8 +148,10 @@ export namespace Systic::System::Concurrency {
                     Systic::System::Concurrency::Pause();
                 }
             }
+
             /**
              * Find a vacant slot in the array.
+             * Vacancy bit 0 = Vacant / empty, bit 1 = Occupied / present.
              * @MethodKind Hot
              * @return The index of the vacant slot, or static_cast<std::size_t>(-1) if full.
              */
@@ -181,7 +194,7 @@ export namespace Systic::System::Concurrency {
                 this->controls = reinterpret_cast<std::uint64_t*>(this->metadata + 1);
                 this->vacancy = reinterpret_cast<std::uint64_t*>(this->metadata + numberOfBitmaskSlots + 1);
             }
-            
+
             /**
              * @MethodKind Cold
              * Destructor cleaning up raw memory and releasing all owned objects.
@@ -245,6 +258,7 @@ export namespace Systic::System::Concurrency {
             /**
              * @MethodKind Hot
              * Insert an item at a specific index, overwriting and deleting any existing item.
+             * Sets vacancy bit 1 (occupied / present) when inserting into a vacant slot.
              * @param item Unique pointer owning the item.
              * @param index Target slot index.
              * @return Result containing SlotOperationStatus and target index.
@@ -268,7 +282,7 @@ export namespace Systic::System::Concurrency {
                     if (*slot != nullptr) {
                         delete *slot;
                     } else {
-                        // If the slot was previously vacant, update vacancy bitmask to marked/occupied
+                        // If the slot was previously vacant (0), set vacancy bit to 1 (occupied / present).
                         std::atomic_ref<std::uint64_t> vacancySlot(this->vacancy[bitmaskSlotIndex]);
                         (void) vacancySlot.fetch_or(mask, std::memory_order_release);
                     }
@@ -324,7 +338,7 @@ export namespace Systic::System::Concurrency {
 
             /**
              * @MethodKind Hot
-             * Deletes the item at index, resets slot memory, and releases the vacancy bit.
+             * Deletes the item at index, resets slot memory, and clears the vacancy bit to 0 (vacant / empty).
              * @param index Target slot index.
              * @return Result containing SlotOperationStatus and freed index.
              */
@@ -345,7 +359,6 @@ export namespace Systic::System::Concurrency {
                     delete *slot;
                     *slot = nullptr;
 
-
                     std::atomic_ref<std::uint64_t> vacancySlot(this->vacancy[bitmaskSlotIndex]);
                     (void) vacancySlot.fetch_and(~mask, std::memory_order_release);
                 });
@@ -363,24 +376,135 @@ export namespace Systic::System::Concurrency {
 
             /**
              * @MethodKind Hot
-             * Get direct pointer to vacancy bits.
+             * Get direct pointer to vacancy bits (0 = vacant / empty, 1 = occupied / present).
              */
             [[nodiscard]] const std::uint64_t* getVacancy() const noexcept {
                 return this->vacancy;
             }
 
-        #ifndef RelWithDebInfo
-                const std::uint64_t* getControls() const noexcept {
-                        return this->controls;
+            /**
+             * @MethodKind Hot
+             * Atomically claims a specific slot by index via control-bit CAS (0 = free -> 1 = busy),
+             * detaches its pointer, clears vacancy bit to 0 (vacant / empty), releases control bit to 0 (free),
+             * and transfers ownership back as std::unique_ptr<T>.
+             * @param index Target slot index within capacity.
+             * @param waitIfSlotIsBusy If true, will spin-wait until the slot is free to claim; if false, will return
+             * immediately if the slot is busy.
+             * @return SlotOperationResult<std::unique_ptr<T>> owning the slot item, or error status with empty unique_ptr.
+             */
+            [[nodiscard]] SlotOperationResult<std::unique_ptr<T>> acquireSlot(std::size_t& index, bool waitIfSlotIsBusy = false) noexcept {
+                if (!this->size || !*this->size || index >= *this->size) [[unlikely]] {
+                    return {SlotOperationStatus::ErrorInvalidIndex, {}};
+                }
+
+                const std::size_t wordIdx = index >> 6;
+                const std::size_t bitIdx = index & 63ULL;
+                const std::uint64_t mask = 1ULL << bitIdx;
+
+                std::atomic_ref<std::uint64_t> controlWord(this->controls[wordIdx]);
+                std::atomic_ref<std::uint64_t> vacancyWord(this->vacancy[wordIdx]);
+
+                std::uint64_t expected = controlWord.load(std::memory_order_relaxed);
+
+                do {
+                    if ((expected & mask) == 0ULL) {
+                        if (controlWord.compare_exchange_weak(
+                                expected,
+                                expected | mask,
+                                std::memory_order_acquire,
+                                std::memory_order_relaxed)) {
+                            // vacancy bit 1 = occupied / present, 0 = vacant / empty.
+                            if ((vacancyWord.load(std::memory_order_acquire) & mask) == 0ULL || this->array[index] == nullptr) {
+                                (void)controlWord.fetch_and(~mask, std::memory_order_release);
+                                return {SlotOperationStatus::ErrorSlotIsVacant, {}};
+                            }
+
+                            T* rawItem = this->array[index];
+                            // Detach pointer, mark slot vacant (0), and release control bit (0 = free).
+                            this->array[index] = nullptr;
+                            (void)vacancyWord.fetch_and(~mask, std::memory_order_release);
+                            (void)controlWord.fetch_and(~mask, std::memory_order_release);
+                            return {SlotOperationStatus::Success, std::unique_ptr<T>(rawItem)};
+                        }
+                    } else {
+                        expected = controlWord.load(std::memory_order_relaxed);
                     }
 
-                const std::uint64_t* getMetadata() const noexcept {
-                        return this->metadata;
+                    if (!waitIfSlotIsBusy) {
+                        return {SlotOperationStatus::ErrorSlotIsBusy, {}};
                     }
+
+                    // Pause to prevent busy-waiting and to make cpu relax.
+                    Systic::System::Concurrency::Pause();
+                } while (waitIfSlotIsBusy);
+
+                return {SlotOperationStatus::ErrorSlotIsBusy, {}};
+            }
+
+
+            /**
+            - * @MethodKind Hot
+            - * Scans bitmasks starting from an optional slot index (wrapping across all words)
+            - * for a ready candidate slot (vacancy bit 1 = occupied, control bit 0 = free)
+            - * and delegates ownership transfer to acquireSlot.
+            - * @param startIndex Optional slot index indicating where the scan begins.
+            - * @return SlotOperationResult<std::unique_ptr<T>> with the claimed item, or an empty result if none is available.
+             */
+            [[nodiscard]] SlotOperationResult<std::unique_ptr<T>> acquireFirstReadySlot(const std::size_t startIndex = 0) noexcept {
+                if (!this->size || !*this->size) [[unlikely]] {
+                    return {SlotOperationStatus::ErrorOutOfBounds, {}};
+                }
+
+                const std::size_t totalSlots = *this->size;
+                const std::size_t numberOfBitmaskSlots = (totalSlots + 63ULL) >> 6;
+                const std::size_t startWord = (startIndex >> 6) % numberOfBitmaskSlots;
+
+                for (std::size_t offset = 0; offset < numberOfBitmaskSlots; ++offset) {
+                    const std::size_t wordIdx = (startWord + offset) % numberOfBitmaskSlots;
+                    const std::atomic_ref<std::uint64_t> controlWord(this->controls[wordIdx]);
+                    const std::atomic_ref<std::uint64_t> vacancyWord(this->vacancy[wordIdx]);
+
+                    // vacancy bit: 0 = vacant / empty, 1 = occupied / present; control bit: 0 = free, 1 = busy.
+                    auto loadCandidates = [&]() noexcept -> std::uint64_t {
+                        const std::uint64_t controlBits = controlWord.load(std::memory_order_acquire);
+                        const std::uint64_t vacancyBits = vacancyWord.load(std::memory_order_acquire);
+                        return vacancyBits & (~controlBits);
+                    };
+
+                    std::uint64_t candidates = loadCandidates();
+
+                    while (candidates != 0ULL) {
+                        const std::size_t bitIdx = static_cast<std::size_t>(std::countr_zero(candidates));
+                        const std::uint64_t bitMask = 1ULL << bitIdx;
+                        std::size_t slotIndex = (wordIdx << 6) + bitIdx;
+
+                        if (slotIndex >= totalSlots) {
+                            break;
+                        }
+
+                        auto result = this->acquireSlot(slotIndex);
+                        if (result.status == SlotOperationStatus::Success) {
+                            return result;
+                        }
+
+                        candidates = loadCandidates() & (~bitMask);
+                    }
+                }
+
+                return {SlotOperationStatus::ErrorEntireArrayIsBusy, {}};
+            }
+
+        #ifndef RelWithDebInfo
+                const std::uint64_t* getControls() const noexcept {
+                    return this->controls;
+                }
+
+                const std::uint64_t* getMetadata() const noexcept {
+                    return this->metadata;
+                }
         #endif
 
         #ifndef NDEBUG
-
                 friend std::ostream& operator<<(std::ostream& os, const SlotThreadSafe<T>& item) {
                     for (std::size_t i = 0; i < *item.getSize(); ++i) {
                         os << '[' << i << "=> (";
@@ -391,6 +515,6 @@ export namespace Systic::System::Concurrency {
                     }
                     return os;
                 }
-            #endif
+        #endif
     };
 } // namespace Systic::System::Concurrency

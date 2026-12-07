@@ -190,6 +190,81 @@ public:
         EXPECT_EQ(fullCount.load(), totalAttempts - T::arraySize)
             << "Total rejected attempts did not match overflow delta!";
     }
+
+    /**
+     * @brief Verifies non-wait and wait acquisition modes against slots held busy via atomic flags.
+     *
+     * Holds a subset of slots busy using `std::atomic<bool>` flags, asserts immediate
+     * `ErrorSlotIsBusy` with a null value when `waitIfSlotIsBusy == false`, and verifies
+     * successful ownership acquisition once the release flag is set when `waitIfSlotIsBusy == true`.
+     */
+    void assertSlotAcquirement() {
+        constexpr std::size_t busyCount = (T::arraySize < 4ULL) ? 1ULL : 4ULL;
+
+        std::array<std::atomic<bool>, busyCount> enteredFlags{};
+        std::array<std::atomic<bool>, busyCount> releaseFlags{};
+        for (std::size_t i = 0; i < busyCount; ++i) {
+            enteredFlags[i].store(false, std::memory_order_relaxed);
+            releaseFlags[i].store(false, std::memory_order_relaxed);
+        }
+
+        std::vector<std::jthread> holders;
+        holders.reserve(busyCount);
+
+        for (std::size_t i = 0; i < busyCount; ++i) {
+            holders.emplace_back([this, i, &enteredFlags, &releaseFlags]() {
+                this->operationTester->holdSlotBusyUntil(i, enteredFlags[i], releaseFlags[i]);
+            });
+            while (!enteredFlags[i].load(std::memory_order_acquire)) {
+                Systic::System::Concurrency::Pause();
+            }
+        }
+
+        // 1. Non-wait mode: must fail immediately with ErrorSlotIsBusy and null value
+        for (std::size_t i = 0; i < busyCount; ++i) {
+            const auto busyRes = this->operationTester->acquireSlotAt(i, false);
+            EXPECT_EQ(busyRes.getStatus(), SlotOperationStatus::ErrorSlotIsBusy)
+                << "Expected immediate ErrorSlotIsBusy on busy slot " << i;
+            EXPECT_EQ(busyRes.getValue(), nullptr)
+                << "Expected nullptr value on failed acquire for busy slot " << i;
+        }
+
+        // 2. Wait mode: block on acquireSlotAt(i, true) on a worker thread, then release flag
+        for (std::size_t i = 0; i < busyCount; ++i) {
+            std::atomic<bool> acquiredReady{false};
+            SlotOperationStatus waitStatus{SlotOperationStatus::ErrorSlotIsBusy};
+            std::unique_ptr<SlotType> claimedSlot{};
+
+            std::jthread waiter([this, i, &acquiredReady, &waitStatus, &claimedSlot]() {
+                auto res = this->operationTester->acquireSlotAt(i, true);
+                waitStatus = res.getStatus();
+                if (waitStatus == SlotOperationStatus::Success) {
+                    claimedSlot = std::move(res).getValue();
+                }
+                acquiredReady.store(true, std::memory_order_release);
+            });
+
+            // Briefly yield/pause so the waiter actually enters the busy-wait path before release
+            for (int spin = 0; spin < 64; ++spin) {
+                Systic::System::Concurrency::Pause();
+            }
+            EXPECT_FALSE(acquiredReady.load(std::memory_order_acquire))
+                << "Wait-mode acquire completed before slot " << i << " was released";
+
+            releaseFlags[i].store(true, std::memory_order_release);
+            waiter.join();
+
+            EXPECT_TRUE(acquiredReady.load(std::memory_order_acquire));
+            EXPECT_EQ(waitStatus, SlotOperationStatus::Success)
+                << "Expected Success after releasing busy slot " << i;
+            EXPECT_NE(claimedSlot, nullptr)
+                << "Expected valid owned slot after releasing busy slot " << i;
+        }
+
+        for (std::size_t i = 0; i < busyCount; ++i) {
+            releaseFlags[i].store(true, std::memory_order_release);
+        }
+    }
 };
 
 // Register GoogleTest typed parameter suite
@@ -203,6 +278,7 @@ TYPED_TEST(SlotThreadSafeStressTest, SlotThreadSafeStress) {
     this->assertAdd();
     this->assertDelete();
     this->assertOverfillAdd();
+    this->assertSlotAcquirement();
 }
 
 } // namespace Systic::System::Concurrency::Test

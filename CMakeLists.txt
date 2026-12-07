@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(arrayslotthreadsafe VERSION 0.4.0 LANGUAGES CXX)
+project(slotthreadsafe VERSION 0.6.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

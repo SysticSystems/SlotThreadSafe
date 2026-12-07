@@ -209,6 +209,42 @@ public:
         const auto result = this->safeArray->removeAt(index);
         return result.getStatus();
     }
+
+
+    /**
+     * @brief Holds a slot locked via `peek` until `releaseFlag` becomes true.
+     * @param idx Target slot index to lock.
+     * @param enteredFlag Set to true once the lock is acquired and callback is active.
+     * @param releaseFlag Spin-waited until set to true, releasing the control bit on exit.
+     */
+    void holdSlotBusyUntil(const std::size_t idx,
+                           std::atomic<bool>& enteredFlag,
+                           const std::atomic<bool>& releaseFlag) const noexcept {
+        const auto result = this->safeArray->template peek<void>(
+            idx,
+            [&enteredFlag, &releaseFlag](const SlotType* /*slot*/) noexcept {
+                enteredFlag.store(true, std::memory_order_release);
+                while (!releaseFlag.load(std::memory_order_acquire)) {
+                    Systic::System::Concurrency::Pause();
+                }
+            }
+        );
+        EXPECT_EQ(result.getStatus(), SlotOperationStatus::Success);
+    }
+
+    /**
+     * @brief Acquires a specific slot by index and returns the full operation result.
+     */
+    [[nodiscard]] auto acquireSlotAt(std::size_t idx, bool waitIfSlotIsBusy = false) noexcept {
+        return this->safeArray->acquireSlot(idx, waitIfSlotIsBusy);
+    }
+
+    /**
+     * @brief Scans for and claims the first ready slot, returning the full operation result.
+     */
+    [[nodiscard]] auto acquireFirstReady() noexcept {
+        return this->safeArray->acquireFirstReadySlot();
+    }
 };
 
 } // namespace Systic::System::Concurrency::Test

@@ -1,6 +1,7 @@
 module;
 
 #include <cstdint>
+#include <utility>
 
 export module Systic.System.Concurrency.SlotThreadSafe:SlotOperationResult;
 
@@ -16,7 +17,11 @@ export namespace Systic::System::Concurrency {
         ErrorArrayFull = -1,
         ErrorOutOfBounds = -2,
         ErrorNullPointer = -3,
-        ErrorSlotEmpty = -4
+        ErrorSlotEmpty = -4,
+        ErrorSlotIsBusy = -5,
+        ErrorEntireArrayIsBusy = -6,
+        ErrorInvalidIndex = -7,
+        ErrorSlotIsVacant = -8
     };
 
     /**
@@ -46,8 +51,12 @@ export namespace Systic::System::Concurrency {
             return status;
         }
 
-        [[nodiscard]] constexpr ValueType getValue() const noexcept {
+        [[nodiscard]] constexpr const ValueType& getValue() const noexcept {
             return value;
+        }
+
+        [[nodiscard]] constexpr ValueType&& getValue() noexcept {
+            return std::move(value);
         }
     };
 
